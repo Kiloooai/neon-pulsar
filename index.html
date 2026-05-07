@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Neon Pulsar — rotating neutron star with sweeping beams</title>
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body { background:#050505; color:#ccc; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; overflow:hidden; }
+    canvas { display:block; width:100vw; height:100vh; }
+    #ui {
+      position:absolute; top:10px; left:10px; width:300px;
+      background:rgba(10,10,20,0.85); border:1px solid #444;
+      border-radius:6px; padding:12px; font-size:13px;
+      box-shadow:0 0 10px rgba(0,255,255,0.15);
+    }
+    h2 { margin:0 0 8px 0; font-size:16px; color:#0ff; text-shadow:0 0 8px #0ff; }
+    .row { display:flex; justify-content:space-between; margin:6px 0; }
+    label { color:#aaa; }
+    input[type="range"] { width:180px; }
+    .val { color:#0f0; min-width:40px; text-align:right; }
+    button {
+      width:100%; margin:4px 0; padding:8px; background:#111; color:#0ff;
+      border:1px solid #0ff; border-radius:4px; cursor:pointer; font-size:13px;
+      box-shadow:0 0 6px rgba(0,255,255,0.3);
+    }
+    button:hover { background:#022; }
+    #stats {
+      position:absolute; top:10px; right:10px;
+      background:rgba(10,10,20,0.85); border:1px solid #444;
+      border-radius:6px; padding:10px 14px; font-size:12px;
+      box-shadow:0 0 10px rgba(0,255,255,0.15);
+    }
+    #hint {
+      position:absolute; bottom:10px; left:0; right:0; text-align:center;
+      font-size:12px; color:#666; pointer-events:none;
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <h2>Neon Pulsar</h2>
+  <div class="row"><label>Rotation speed</label><input id="speed" type="range" min="0" max="200" value="80"><span class="val" id="v-speed">80</span></div>
+  <div class="row"><label>Beam width</label><input id="beamW" type="range" min="1" max="20" value="5"><span class="val" id="v-beamW">5</span></div>
+  <div class="row"><label>Glow</label><input id="glow" type="range" min="0" max="50" value="20"><span class="val" id="v-glow">20</span></div>
+  <div class="row"><label>Pulse interval (s)</label><input id="pulse" type="range" min="20" max="200" value="100"><span class="val" id="v-pulse">100</span></div>
+  <div class="row"><label>Beam color</label><input id="colorH" type="range" min="0" max="360" value="180"><span class="val" id="v-colorH">180</span></div>
+  <div class="row"><label>Auto rotate</label><input id="autoRot" type="range" min="-10" max="10" value="2"><span class="val" id="v-autoRot">2</span></div>
+  <div class="row"><label>Zoom</label><input id="zoom" type="range" min="10" max="200" value="60"><span class="val" id="v-zoom">60</span></div>
+  <button id="reset">Reset Camera</button>
+  <button id="pulseNow">Trigger Pulse</button>
+</div>
+<div id="stats">
+  FPS: <span id="fps">0</span><br>
+  Beams: 2<br>
+  Pulse in: <span id="pulseTimer">0.0</span>s
+</div>
+<div id="hint">Drag to pan • Scroll to zoom • Double-click to center on pulsar</div>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  let W, H, cx, cy;
+  const resize = () => { W=canvas.width=innerWidth; H=canvas.height=innerHeight; cx=W/2; cy=H/2; };
+  resize();
+  window.addEventListener('resize', resize);
+
+  // Camera
+  let cam = { x:0, y:0, zoom:60 }; // world units per canvas unit (inverse scale factor)
+  const worldToScreen = (x,y) => ({ x:(x-cam.x)*cam.zoom + cx, y:(y-cam.y)*cam.zoom + cy });
+  const screenToWorld = (sx,sy) => ({ x:(sx-cx)/cam.zoom + cam.x, y:(sy-cy)/cam.zoom + cam.y });
+
+  // Interaction
+  let dragging = false, lastMouse = null;
+  canvas.addEventListener('mousedown', e => { dragging=true; lastMouse={x:e.clientX,y:e.clientY}; });
+  window.addEventListener('mouseup', () => dragging=false);
+  window.addEventListener('mousemove', e => {
+    if(dragging && lastMouse) {
+      const dx = e.clientX - lastMouse.x, dy = e.clientY - lastMouse.y;
+      cam.x -= dx/cam.zoom; cam.y -= dy/cam.zoom;
+      lastMouse={x:e.clientX,y:e.clientY};
+    }
+  });
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    const factor = e.deltaY>0 ? 0.92 : 1.08;
+    cam.zoom *= factor;
+    cam.zoom = Math.max(5, Math.min(300, cam.zoom));
+    document.getElementById('zoom').value = Math.round(cam.zoom);
+    document.getElementById('v-zoom').textContent = Math.round(cam.zoom);
+  }, {passive:false});
+  canvas.addEventListener('dblclick', () => { cam.x=0; cam.y=0; });
+
+  // UI bindings
+  const bind = (id, target, display, transform = v=>v) => {
+    const el = document.getElementById(id);
+    el.addEventListener('input', () => {
+      target[display] = transform(parseFloat(el.value));
+      document.getElementById('v-'+id).textContent = el.value;
+    });
+  };
+  bind('speed', params, 'rotSpeed', v=>v/5000);
+  bind('beamW', params, 'beamWidth', v=>v/10);
+  bind('glow', params, 'glow', v=>v);
+  bind('pulse', params, 'pulseInterval', v=>v/100);
+  bind('colorH', params, 'baseHue', v=>v);
+  bind('autoRot', params, 'autoRotate', v=>v/1000);
+  bind('zoom', cam, 'zoom', v=>parseFloat(v));
+
+  document.getElementById('reset').onclick = () => { cam.x=0; cam.y=0; cam.zoom=60; document.getElementById('zoom').value=60; document.getElementById('v-zoom').textContent='60'; };
+  document.getElementById('pulseNow').onclick = triggerPulse;
+
+  // Params
+  const params = {
+    rotSpeed: 0.016,     // radians per frame
+    beamWidth: 0.5,
+    glow: 20,
+    pulseInterval: 1.0,  // seconds
+    baseHue: 180,
+    autoRotate: 0.002,
+    beams: 2,
+    pulseActive: 0.0,    // remaining time
+    pulseDuration: 0.25,  // seconds
+  };
+
+  // Pulsar shape (neutron star approximation)
+  const star = { a:3, b:2.2, c:1.8 }; // ellipsoid radii (world units)
+  let angle = 0;
+  let nextPulse = params.pulseInterval;
+
+  function triggerPulse() {
+    params.pulseActive = params.pulseDuration;
+    nextPulse = params.pulseInterval;
+    flashIntensity = 1.0;
+  }
+
+  // Flash overlay
+  let flashIntensity = 0;
+
+  function draw() {
+    // Time step
+    const dt = 1/60;
+    nextPulse -= dt;
+    if(nextPulse <= 0) triggerPulse();
+    if(params.pulseActive > 0) params.pulseActive -= dt;
+    const pulseFactor = params.pulseActive > 0 ? 1 + 0.5*Math.sin(params.pulseActive*30) : 1.0;
+
+    // Spin
+    angle += params.rotSpeed + params.autoRotate;
+
+    // Clear
+    ctx.fillStyle = '#050505';
+    ctx.fillRect(0,0,W,H);
+
+    // Flash
+    if(flashIntensity > 0) {
+      ctx.fillStyle = `rgba(0,255,255,${flashIntensity*0.15})`;
+      ctx.fillRect(0,0,W,H);
+      flashIntensity -= 0.05;
+      if(flashIntensity<0) flashIntensity=0;
+    }
+
+    // Draw pulsar body (ellipsoid)
+    const a = star.a * pulseFactor;
+    const b = star.b * pulseFactor;
+    const c = star.c * pulseFactor;
+
+    // Transform ellipsoid to screen
+    // Simple approximate: draw ellipse centered
+    const sPulse = worldToScreen(0,0);
+    const sA = a * cam.zoom;
+    const sB = b * cam.zoom;
+    ctx.beginPath();
+    ctx.ellipse(sPulse.x, sPulse.y, sA, sB, 0, 0, Math.PI*2);
+    ctx.fillStyle = '#000';
+    ctx.fill();
+    ctx.strokeStyle = `hsl(${params.baseHue},100%,70%)`;
+    ctx.lineWidth = 2;
+    ctx.shadowBlur = params.glow;
+    ctx.shadowColor = ctx.strokeStyle;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Draw beams (cones) swept by rotation
+    // Represent beams as long narrow polygons trailing behind the pulsar along its spin axis
+    // For simplicity: two opposing beams from the pulsar center in a plane
+    ctx.save();
+    ctx.translate(sPulse.x, sPulse.y);
+    ctx.rotate(angle);
+
+    // Beam cone half-angle ~15°; world length
+    const beamLen = 200 * cam.zoom;
+    const coneSpread = 0.25; // radians
+
+    for(let b=0; b<params.beams; b++) {
+      ctx.save();
+      // Each beam gets a hue offset
+      const hue = (params.baseHue + b*30) % 360;
+      ctx.strokeStyle = `hsl(${hue},100%,70%)`;
+      ctx.fillStyle = `hsla(${hue},100%,70%,0.06)`;
+      ctx.shadowBlur = params.glow * (params.pulseActive>0 ? 2 : 1);
+      ctx.shadowColor = ctx.strokeStyle;
+      ctx.lineWidth = params.beamWidth * cam.zoom;
+
+      // Rotate each beam around Z (out of plane) to spread around equator
+      const theta = b * (Math.PI / params.beams);
+      ctx.rotate(theta);
+
+      // Draw a wedge/cone coming out along +X axis
+      ctx.beginPath();
+      ctx.moveTo(0,0);
+      ctx.lineTo(beamLen, -Math.tan(coneSpread)*beamLen);
+      ctx.lineTo(beamLen, Math.tan(coneSpread)*beamLen);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // Stats
+    document.getElementById('fps').textContent = Math.round(1/dt);
+    document.getElementById('pulseTimer').textContent = nextPulse.toFixed(1);
+
+    requestAnimationFrame(draw);
+  }
+
+  draw();
+})();
+</script>
+</body>
+</html>
